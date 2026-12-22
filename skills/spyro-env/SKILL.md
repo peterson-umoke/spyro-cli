@@ -11,7 +11,7 @@ Manage remote environment files.
 
 ## Before you run it
 
-`env diff` never prints values (every value is `***`), only which keys differ. `env pull` writes the remote .env to a local file: never cat or paste its contents into a chat. `env push` overwrites the remote .env (a new one is created as the profile's `sudo_user`); the local file must exist. To change one key use `env set` (update or add), `env unset` (delete), `env hide`/`env unhide` (comment out / back in); commented lines are never treated as values. Never put a value on the command line: pipe it with `--stdin`, use `--from-local-env NAME` or `--generate`; without a terminal they need `--yes`, and `--dry-run` previews a redacted diff. Writes are atomic, refuse if the file changed since it was read, and keep a backup (`env backups`, `env restore`). A duplicated key is refused unless `--all`. `env keys` and `env has` read key names only. On `artisan = true` profiles each write also runs `config:cache` (if cached), `horizon:terminate`, `queue:restart` and `octane:reload`; pass `--no-reload` only when the user wants to batch several edits, then reload once with `spyro artisan`.
+`env diff` never prints values (every value is `***`), only which keys differ. `env pull` writes the remote .env to a local file: never cat or paste its contents into a chat. `env push` overwrites the remote .env (written as the profile's `sudo_user` when it has one, so a new file is theirs); the local file must exist. To change one key use `env set` (update or add), `env unset` (delete), `env hide`/`env unhide` (comment out / back in); commented lines are never treated as values. Never put a value on the command line: pipe it with `--stdin`, use `--from-local-env NAME` or `--generate`; without a terminal they need `--yes`, and `--dry-run` previews a redacted diff. Writes are atomic, refuse if the file changed since it was read, and keep a backup (`env backups`, `env restore`). A duplicated key is refused unless `--all`. `env keys` and `env has` read key names only. On `artisan = true` profiles each write also runs `config:cache` (if cached), `horizon:terminate`, `queue:restart` and `octane:reload`; pass `--no-reload` only when the user wants to batch several edits, then reload once with `spyro artisan`.
 
 Read `spyro profiles` first for hosts and `remote_path`; the `spyro` skill has the safety rules.
 
@@ -138,7 +138,7 @@ Usage: spyro env push [OPTIONS] [SOURCE]
 
   Push local .env file to remote server.
 
-  A .env that does not exist yet is created as the profile's sudo_user.
+  With a sudo_user the .env is written as that user (a new one is theirs).
 
 Options:
   -p, --profile TEXT  Profile name (optional with one profile or a [defaults] profile)

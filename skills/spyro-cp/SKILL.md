@@ -11,7 +11,7 @@ Securely copy files with auto-sudo escalation.
 
 ## Before you run it
 
-Remote side: `:relative` resolves against the profile's `remote_path`; `/abs` and `~/x` are used as given (no colon). `--home` resolves relative paths against the SSH home instead. Use `-r` for directories, `--mkdir` to create a missing destination folder (`--parents` re-creates the source's relative path under DEST instead). Inside `remote_path`, new files and folders are given to the profile's `sudo_user` (the app user); a file that already exists keeps its owner and mode. Elsewhere on `sudo = true` profiles, protected targets are installed by root after a three-second Ctrl-C window and new files are root-owned. Prefer `-p <profile>` over `--all`; `--all` also hits production profiles.
+Remote side: `:relative` resolves against the profile's `remote_path`; `/abs` and `~/x` are used as given (no colon). `--home` resolves relative paths against the SSH home instead. Use `-r` for directories, `--mkdir` to create a missing destination folder (`--parents` re-creates the source's relative path under DEST instead). Inside `remote_path` the copy is written as the profile's `sudo_user` (the app user): new files and folders are theirs, a file that already exists keeps its owner and mode, and one the app user cannot write fails with 'Permission denied' (never written by root there). Elsewhere on `sudo = true` profiles, protected targets are installed by root after a three-second Ctrl-C window and new files are root-owned. Prefer `-p <profile>` over `--all`; `--all` also hits production profiles.
 
 Read `spyro profiles` first for hosts and `remote_path`; the `spyro` skill has the safety rules.
 
@@ -24,9 +24,9 @@ Usage: spyro cp [OPTIONS] SRC DEST
 
   Securely copy files with auto-sudo escalation.
 
-  Inside the profile's remote_path, new files and folders are given to the profile's sudo_user (the
-  app user): they are staged with SCP and installed by root. A file that already exists is
-  overwritten in place and keeps its owner and mode.
+  Inside the profile's remote_path, the copy is written as the profile's sudo_user (the app user),
+  so new files and folders are theirs. A file that already exists is overwritten in place and keeps
+  its owner and mode; one the app user cannot write is refused.
 
   Elsewhere, local-to-remote copies on sudo-enabled profiles check destination permissions.
   Protected paths are announced, wait three seconds for Ctrl-C cancellation, then are installed by

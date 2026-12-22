@@ -5,9 +5,11 @@ belong to that user. The reverse of `su = true`."""
 from __future__ import annotations
 
 import os
+import shutil
 import stat
 import subprocess
 import threading
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -125,74 +127,87 @@ def test_root_login_runs_wp_as_the_app_user(project):
 
 
 # ---------------------------------------------------------------------------
-# The root install step: copy into place, give what it created to the owner
+# The install step: root hands over the private staging folder, the app user
+# does the write. Root must never touch the app tree itself, which the app user
+# controls (a planted symlink would turn that into a write anywhere).
 # ---------------------------------------------------------------------------
+
+_STUBS = {
+    "chown": 'printf "chown %s\\n" "$*" >>"$LOG"\n',
+    "runuser": '[ "$1" = -u ] || exit 64\nprintf "runuser %s\\n" "$2" >>"$LOG"\nshift 3\nexec "$@"\n',
+    "sudo": '[ "$1" = -u ] || exit 64\nprintf "sudo %s\\n" "$2" >>"$LOG"\nshift 2\nexec "$@"\n',
+}
 
 
 @pytest.fixture
 def install(tmp_path):
-    """Run _CP_INSTALL for real; `chown` is a stub that records what it was asked to change."""
-    log = tmp_path / "chown.log"
-    stub = tmp_path / "stub" / "chown"
-    stub.parent.mkdir()
-    stub.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >>{log}\n')
-    stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+    """Run _CP_INSTALL for real. `chown`, `runuser` and `sudo` are stubs that record
+    how they were called (the last two then run the command); returns (exit code, log)."""
+    log = tmp_path / "calls.log"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name in ("sh", "cp", "mkdir", "rm", "dirname"):  # nothing else, so no real runuser/sudo
+        (bin_dir / name).symlink_to(shutil.which(name))
 
-    def run(src, dest, owner="www-data:", mkdir_dir=""):
+    def run(src, dest, owner="www-data", mkdir_dir="", stubs=("chown", "runuser")):
+        for name in stubs:
+            (bin_dir / name).write_text("#!/bin/sh\n" + _STUBS[name])
+            (bin_dir / name).chmod(0o755)
         done = subprocess.run(
             ["sh", "-c", commands._CP_INSTALL, "sh", str(src), str(dest), owner, str(mkdir_dir)],
-            env={**os.environ, "PATH": f"{stub.parent}:{os.environ['PATH']}"},
-            capture_output=True, text=True,
+            env={"PATH": str(bin_dir), "LOG": str(log)}, capture_output=True, text=True,
         )
-        assert done.returncode == 0, done.stderr
-        return sorted(log.read_text().splitlines()) if log.exists() else []
+        return done.returncode, log.read_text().splitlines() if log.exists() else []
 
     return run
 
 
-def test_install_gives_a_new_file_to_the_owner(install, tmp_path):
-    (tmp_path / "f.txt").write_text("new")
+@pytest.fixture
+def staged(tmp_path):
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    (stage / "f.txt").write_text("new")
     (tmp_path / "app").mkdir()
-    changed = install(tmp_path / "f.txt", tmp_path / "app")  # into a folder, like cp
-    assert (tmp_path / "app" / "f.txt").read_text() == "new"
-    assert changed == [f"-h -- www-data: {tmp_path}/app/f.txt"]
+    return stage / "f.txt"
 
 
-def test_install_overwrites_an_existing_file_without_touching_its_owner_or_mode(install, tmp_path):
-    (tmp_path / "f.txt").write_text("new")
-    target = tmp_path / ".env"
+def test_install_writes_as_the_app_user_and_root_only_touches_the_stage(install, staged, tmp_path):
+    code, log = install(staged, tmp_path / "app")  # into a folder, like cp
+    assert code == 0 and (tmp_path / "app" / "f.txt").read_text() == "new"
+    assert log == [f"chown -R -h -- www-data: {staged.parent}", "runuser www-data"]
+    assert not staged.parent.exists()  # root cleans up: the SSH user no longer owns it
+
+
+def test_install_creates_missing_folders_as_the_app_user(install, staged, tmp_path):
+    dest = tmp_path / "app" / "a" / "b" / "f.txt"
+    code, log = install(staged, dest, mkdir_dir=dest.parent)
+    assert code == 0 and dest.read_text() == "new"
+    assert [line for line in log if line.startswith("chown")] == [f"chown -R -h -- www-data: {staged.parent}"]
+
+
+def test_install_overwrites_an_existing_file_in_place(install, staged, tmp_path):
+    target = tmp_path / "app" / ".env"
     target.write_text("old")
     target.chmod(0o640)
-    assert install(tmp_path / "f.txt", target) == []
+    assert install(staged, target)[0] == 0
     assert target.read_text() == "new" and stat.S_IMODE(target.stat().st_mode) == 0o640
 
 
-def test_install_of_a_folder_into_an_existing_tree_changes_only_what_is_new(install, tmp_path):
-    src = tmp_path / "stage" / "theme"
-    (src / "inc").mkdir(parents=True)
-    (src / "style.css").write_text("new")
-    (src / "inc" / "new.php").write_text("new")
-    live = tmp_path / "themes" / "theme"
-    live.mkdir(parents=True)
-    (live / "style.css").write_text("old")
-    changed = install(src, tmp_path / "themes")
-    assert (live / "style.css").read_text() == "new"
-    assert changed == [f"-h -- www-data: {live}/inc", f"-h -- www-data: {live}/inc/new.php"]
+def test_install_uses_sudo_when_the_server_has_no_runuser(install, staged, tmp_path):
+    code, log = install(staged, tmp_path / "app", stubs=("chown", "sudo"))
+    assert code == 0 and (tmp_path / "app" / "f.txt").read_text() == "new"
+    assert log[-1] == "sudo www-data"
 
 
-def test_install_creates_missing_folders_and_gives_them_to_the_owner(install, tmp_path):
-    (tmp_path / "f.txt").write_text("new")
-    (tmp_path / "app").mkdir()
-    dest = tmp_path / "app" / "a" / "b" / "f.txt"
-    changed = install(tmp_path / "f.txt", dest, mkdir_dir=dest.parent)
-    assert dest.read_text() == "new"
-    assert changed == [f"-h -- www-data: {tmp_path}/app/{rel}" for rel in ("a", "a/b", "a/b/f.txt")]
+def test_install_without_an_owner_copies_as_root_and_changes_no_ownership(install, staged, tmp_path):
+    code, log = install(staged, tmp_path / "app.conf", owner="")
+    assert code == 0 and (tmp_path / "app.conf").read_text() == "new"
+    assert log == [] and not staged.parent.exists()
 
 
-def test_install_without_an_owner_changes_no_ownership(install, tmp_path):
-    (tmp_path / "f.txt").write_text("new")
-    assert install(tmp_path / "f.txt", tmp_path / "app.conf", owner="") == []
-    assert (tmp_path / "app.conf").read_text() == "new"
+def test_a_failed_install_reports_it_and_still_removes_the_stage(install, staged, tmp_path):
+    code, _ = install(staged, tmp_path / "app" / "missing" / "f.txt")
+    assert code != 0 and not staged.parent.exists()
 
 
 # ---------------------------------------------------------------------------
@@ -221,7 +236,7 @@ def test_cp_into_the_app_installs_as_the_app_user_without_the_wait(project):
     assert result.exit_code == 0, result.output
     remote = [argv[-1] for argv, _ in calls if argv[0] == "ssh"]
     assert not any("-w" in cmd for cmd in remote)  # no permission preflight: the answer is known
-    assert any("sudo sh -c" in cmd and "www-data:" in cmd and "/var/www/app/storage/f.txt" in cmd for cmd in remote)
+    assert any("sudo sh -c" in cmd and "/var/www/app/storage/f.txt www-data " in cmd for cmd in remote)
     assert not any(argv[0] == "scp" and "/var/www/app" in argv[-1] for argv, _ in calls)  # staged, not direct
     sleep.assert_not_called()
 
@@ -247,14 +262,62 @@ def test_sync_into_the_app_installs_as_the_app_user(project):
     with patch.object(commands, "PTYRunner", runner_cls):
         commands._run_sync_watch("a", [pin], stop=stop, initial=True)
     calls = [c.args[0] for c in runner_cls.return_value.run.call_args_list]
-    assert any("sudo sh -c" in argv[-1] and "www-data:" in argv[-1] and "/var/www/app/public/a.css" in argv[-1]
+    assert any("sudo sh -c" in argv[-1] and "/var/www/app/public/a.css www-data " in argv[-1]
                for argv in calls if argv[0] == "ssh")
     assert not any(argv[0] == "scp" and "/var/www/app" in argv[-1] for argv in calls)
+
+
+def test_sync_outside_the_app_never_goes_through_root(project):
+    """A folder that is not the app's is written as the SSH user, as before."""
+    site = project / "site"
+    site.mkdir()
+    (site / "a.css").write_text("x")
+    pin = SyncPin(local_path=str(site), remote_path="/srv/other", profile="a")
+    stop = threading.Event()
+    stop.set()
+    runner_cls = MagicMock()
+    runner_cls.return_value.run.return_value = 0
+    with patch.object(commands, "PTYRunner", runner_cls):
+        commands._run_sync_watch("a", [pin], stop=stop, initial=True)
+    calls = [c.args[0] for c in runner_cls.return_value.run.call_args_list]
+    assert not any("sudo" in argv[-1] for argv in calls)
+    assert any(argv[0] == "scp" and argv[-1].endswith(":/srv/other/a.css") for argv in calls)
+
+
+def test_sync_delete_inside_the_app_removes_the_file_as_the_app_user(project):
+    """Never as root: the app user controls that tree and could point a folder elsewhere."""
+    site = project / "site"
+    site.mkdir()
+    (site / "gone.css").write_text("x")
+    pin = SyncPin(local_path=str(site), remote_path="/var/www/app/public", profile="a")
+    stop = threading.Event()
+    runner_cls = MagicMock()
+    run = runner_cls.return_value.run
+    run.return_value = 0
+
+    def removals():  # "rm -f -- <file>": the install script's own `rm -rf -- "$stage"` is not one
+        return [c.args[0][-1] for c in list(run.call_args_list) if "rm -f --" in c.args[0][-1]]
+
+    with patch.object(commands, "PTYRunner", runner_cls):
+        watch = threading.Thread(target=commands._run_sync_watch, args=("a", [pin]),
+                                 kwargs={"stop": stop, "delete": True})
+        watch.start()
+        try:
+            time.sleep(1)  # let the watcher start
+            (site / "gone.css").unlink()
+            # Not "any call": the watcher may first report the file's creation (an upload).
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and not removals():
+                time.sleep(0.1)
+        finally:
+            stop.set()
+            watch.join()
+    assert removals() == ["sudo -u www-data rm -f -- /var/www/app/public/gone.css"]
 
 
 def test_env_push_into_the_app_installs_as_the_app_user(project):
     (project / ".env").write_text("A=1\n")
     result, calls, _ = invoke("env", "push", "-p", "a")
     assert result.exit_code == 0, result.output
-    assert any("sudo sh -c" in argv[-1] and "www-data:" in argv[-1] and "/var/www/app/.env" in argv[-1]
+    assert any("sudo sh -c" in argv[-1] and "/var/www/app/.env www-data " in argv[-1]
                for argv, _ in calls if argv[0] == "ssh")

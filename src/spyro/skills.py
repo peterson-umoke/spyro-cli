@@ -32,7 +32,7 @@ NOTES: dict[str, str] = {
     "cp": (
         "Remote side: `:relative` resolves against the profile's `remote_path`; `/abs` and `~/x` are used as given "
         "(no colon). `--home` resolves relative paths against the SSH home instead. "
-        "Use `-r` for directories, `--mkdir` to create a missing destination folder (`--parents` re-creates the source's relative path under DEST instead). Inside `remote_path`, new files and folders are given to the profile's `sudo_user` (the app user); a file that already exists keeps its owner and mode. Elsewhere on `sudo = true` profiles, protected targets are installed by root after a three-second Ctrl-C window and new files are root-owned. "
+        "Use `-r` for directories, `--mkdir` to create a missing destination folder (`--parents` re-creates the source's relative path under DEST instead). Inside `remote_path` the copy is written as the profile's `sudo_user` (the app user): new files and folders are theirs, a file that already exists keeps its owner and mode, and one the app user cannot write fails with 'Permission denied' (never written by root there). Elsewhere on `sudo = true` profiles, protected targets are installed by root after a three-second Ctrl-C window and new files are root-owned. "
         "Prefer `-p <profile>` over `--all`; `--all` also hits production profiles."
     ),
     "db": (
@@ -49,7 +49,7 @@ NOTES: dict[str, str] = {
     "env": (
         "`env diff` never prints values (every value is `***`), only which keys differ. "
         "`env pull` writes the remote .env to a local file: never cat or paste its contents into a chat. "
-        "`env push` overwrites the remote .env (a new one is created as the profile's `sudo_user`); the local file must exist. "
+        "`env push` overwrites the remote .env (written as the profile's `sudo_user` when it has one, so a new file is theirs); the local file must exist. "
         "To change one key use `env set` (update or add), `env unset` (delete), `env hide`/`env unhide` "
         "(comment out / back in); commented lines are never treated as values. "
         "Never put a value on the command line: "
@@ -115,8 +115,8 @@ NOTES: dict[str, str] = {
         "Uploads pinned directories (`spyro pin`) when files change; `--dry-run` first. Secrets/caches are excluded by "
         "framework rules. By default it only uploads files that change while it is running and never deletes: `--initial` first "
         "uploads every non-excluded file, `--delete` also removes the remote file when one is deleted locally "
-        "(files only, never excluded ones). Inside `remote_path`, new files and folders are given to the profile's "
-        "`sudo_user` (the app user); on `sudo = true` profiles a folder the SSH user cannot write is written by root. "
+        "(files only, never excluded ones). Inside `remote_path` it writes and deletes as the profile's "
+        "`sudo_user` (the app user), so new files and folders are theirs. "
         "Otherwise it writes as the SSH user. Missing remote folders are created."
     ),
     "tinker": (
