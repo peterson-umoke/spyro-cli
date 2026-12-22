@@ -89,17 +89,16 @@ def test_a_root_login_inherited_from_ssh_config_counts_too(project, tmp_path, mo
     assert p.user == "root" and p.sudo
 
 
-def test_root_shell_runs_sudo_commands_without_sudo_installed(tmp_path):
+def test_root_shell_runs_sudo_commands_without_sudo_installed():
     """The real thing: `sudo -u X cmd` becomes `runuser -u X`, plain `sudo cmd` just runs."""
-    runuser = tmp_path / "bin" / "runuser"
-    runuser.parent.mkdir()
-    runuser.write_text('#!/bin/sh\n[ "$1" = -u ] || exit 64\nu=$2; shift 3\nprintf "as-%s: " "$u"; exec "$@"\n')
-    runuser.chmod(runuser.stat().st_mode | stat.S_IXUSR)
+    # runuser is root-only (and absent on macOS), so a shell function stands in for it:
+    # functions win over PATH, where the shim puts the real one first on Linux. The real
+    # sudo, if any, is never reached either: the shim's own `sudo` function shadows it.
+    fake_runuser = 'runuser() { [ "$1" = -u ] || return 64; u=$2; shift 3; printf "as-%s: " "$u"; "$@"; }; '
     out: list[str] = []
     ec = PTYRunner().run(
-        ["sh", "-c", root_command("sudo -u www-data echo app && sudo echo server")],
+        ["sh", "-c", fake_runuser + root_command("sudo -u www-data echo app && sudo echo server")],
         on_output=out.append, timeout=10,
-        env={**os.environ, "PATH": f"{runuser.parent}:/usr/bin:/bin"},  # no sudo anywhere
     )
     lines = [line.strip() for line in out if line.strip()]
     assert ec == 0 and lines == ["as-www-data: app", "server"], lines
