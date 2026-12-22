@@ -217,7 +217,7 @@ env_files = [".env"]             # Remote env files to scan for DB credentials
 | `artisan` | bool | `false` | Enable `spyro artisan` commands |
 | `wordpress` | bool | `false` | Enable `spyro wp` commands |
 | `sudo` | bool | `false` | Enable sudo escalation for commands |
-| `sudo_user` | string | `""` | Run app commands (`artisan`, `tinker`, `eval`, `script`, `wp`) as this user via `sudo -u`. Default is root, which leaves root-owned files in `storage/` that the web server can no longer write |
+| `sudo_user` | string | `""` | The app user. App commands (`artisan`, `tinker`, `eval`, `script`, `wp`) run as it, and `cp`, `sync` and `env push` write inside `remote_path` as it, so the files they create belong to it. Default is root, which leaves root-owned files in `storage/` that the web server can no longer write. See [Login user and app user](#login-user-and-app-user) |
 | `su` | bool | `false` | For servers where root cannot log in over SSH and there is no sudo: escalate with `su` and the root password instead. Implies `sudo = true`. See [Servers without sudo](#servers-without-sudo-su--true) |
 | `env_files` | list[str] | `[".env"]` | Remote env files to scan for DB credentials |
 
@@ -737,7 +737,7 @@ spyro cp ./config.php :/var/www/config.php --all
 spyro cp ./config.php :/var/www/config.php --all --except ird-server,production
 ```
 
-`--timeout N` sets the per-profile transfer limit (default 120s). `--mkdir` creates the destination folder when it does not exist (DEST itself when it ends in `/`, otherwise its parent), with sudo when the location needs it. `--parents` instead re-creates the source's relative path under DEST, and works with the `:/remote/path` form. On profiles with `sudo = true`, local-to-remote copies preflight destination permissions. Protected destinations are announced, wait three seconds for Ctrl-C cancellation, then transfer through a temporary path and install with root `sudo`. Overwrites retain the destination owner and mode; newly created files are root-owned. Downloads do not use this escalation path.
+`--timeout N` sets the per-profile transfer limit (default 120s). `--mkdir` creates the destination folder when it does not exist (DEST itself when it ends in `/`, otherwise its parent), with sudo when the location needs it. `--parents` instead re-creates the source's relative path under DEST, and works with the `:/remote/path` form. Inside `remote_path`, a copy is written as the profile's `sudo_user`, so the files and folders it creates are theirs (see [Login user and app user](#login-user-and-app-user)). Elsewhere on profiles with `sudo = true`, local-to-remote copies preflight destination permissions: protected destinations are announced, wait three seconds for Ctrl-C cancellation, then transfer through a temporary path and are installed by root, and newly created files are root-owned. In both cases a file that already exists is overwritten in place and keeps its owner and mode; inside `remote_path`, a file the app user cannot write is refused instead. Downloads do not use this escalation path.
 
 **Path convention:**
 - Local paths: `/path/to/file`
@@ -952,6 +952,28 @@ Everything that escalates on a `sudo = true` profile works the same way here (`a
 
 The root password never falls back to the SSH password. Without a keychain, set `SPYRO_SU_PASSWORD_<PROFILE>` or `SPYRO_SU_PASSWORD`. Root's shell must be POSIX (`sh`, `bash`, `zsh`).
 
+### Login user and app user
+
+The reverse of `su = true`: you log in as a user that can do everything (root, or an account with sudo), and the app belongs to someone else (`www-data`, a deploy user). Name that user with `sudo_user`:
+
+```toml
+[profiles.prod]
+host = "prod.example.com"
+user = "root"                    # or an account with sudo = true
+remote_path = "/var/www/app"
+artisan = true
+sudo_user = "www-data"           # the app user
+```
+
+App work then happens as the app user, everything else as the login user:
+
+- `artisan`, `tinker`, `eval`, `script` and `wp` run as `www-data`.
+- `cp`, `sync` and `env push` write inside `remote_path` as `www-data`, so the files and folders they create are `www-data`'s. A file that already exists is overwritten in place and keeps its owner and mode.
+- Root never writes or deletes inside `remote_path` for these commands. The app user controls that folder, so a compromised site could plant a symlink and aim a root write at any path on the server. The cost: a file there that `www-data` cannot write (a `root:root` `.env`, say) fails with "Permission denied". Fix its owner once with `spyro run`, or copy it to a path outside the app.
+- Outside `remote_path` nothing changes: `spyro cp app.conf /etc/nginx/conf.d/` is still a root-owned file, and service commands (`nginx`, `supervisor`, ...) still run as root.
+
+A profile that logs in as `root` needs neither `sudo = true` nor sudo on the server: Spyro is already root, and steps down with `runuser`. `--no-escalate` on an app command runs it as the login user.
+
 ### Config file location
 
 Spyro walks up from your current directory. Put `spyro.toml` in your project root:
@@ -1020,7 +1042,7 @@ The PTY engine (`src/spyro/core/pty_engine.py`) spawns native `ssh`/`scp` in a p
 
 ### Smart Sync
 
-`spyro sync` uploads a pinned directory's files as they change, and creates missing remote folders as it goes. `spyro pin ... --mkdir` creates the pinned remote folder straight away, so a wrong path or a permission problem shows up when you pin. By default sync only uploads files that change while it is running and never deletes anything: `spyro sync --initial` first uploads every file that is not excluded, and `--delete` also removes the remote file when you delete one locally (single files only, never excluded ones such as `.env`). Sync writes as the SSH user (no sudo).
+`spyro sync` uploads a pinned directory's files as they change, and creates missing remote folders as it goes. `spyro pin ... --mkdir` creates the pinned remote folder straight away, so a wrong path or a permission problem shows up when you pin. By default sync only uploads files that change while it is running and never deletes anything: `spyro sync --initial` first uploads every file that is not excluded, and `--delete` also removes the remote file when you delete one locally (single files only, never excluded ones such as `.env`). Inside `remote_path`, sync writes and deletes as the profile's `sudo_user`, so new files and folders are theirs. Otherwise sync writes as the SSH user.
 
 The sync system (`spyro pin` / `spyro sync`) excludes sensitive files by default:
 

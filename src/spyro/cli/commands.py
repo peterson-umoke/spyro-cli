@@ -44,7 +44,7 @@ from ..core.sync import (
     detect_framework, should_exclude, filter_files,
     FRAMEWORK_EXCLUSIONS, SENSITIVE_PATTERNS,
 )
-from ..core.pty_engine import PTYRunner, build_scp_args, build_ssh_args, su_command
+from ..core.pty_engine import PTYRunner, build_scp_args, build_ssh_args, root_command, su_command
 from ..supervisor.state import (
     all_tunnels,
     get_tunnel,
@@ -142,6 +142,8 @@ def _escalated(p: "ProfileConfig", profile: str, cmd: str) -> tuple[str, dict[st
 
     if p.su:
         return su_command(cmd), {"sudo_password": prompt_for_credential(profile, SU_ACCOUNT), "su": True}
+    if p.user == "root":  # already root: nothing to ask for, and sudo may not be installed
+        return root_command(cmd), {"sudo_password": ""}
     return cmd, {"sudo_password": prompt_for_credential(profile, p.user)}
 
 
@@ -1043,6 +1045,9 @@ def _run_sync_watch(
     ssh_pw = "" if dry_run else prompt_for_credential(profile, p.user)
     runner = PTYRunner()
     made_dirs: set[str] = set()
+    for pin in pins:
+        if _app_owner(p, pin.remote_path):
+            console.print(Text(f"  Writing to {pin.remote_path} as {p.sudo_user}", style="dim"))
 
     def upload(src: Path, pin: SyncPin) -> None:
         local_base = Path(pin.local_path)
@@ -1061,8 +1066,13 @@ def _run_sync_watch(
                 console.print(Text(f"  Would delete: {rel}", style="yellow"))
                 return
             rm = build_ssh_args(host=p.host, user=p.user, port=p.port, key=p.key)
-            rm.append(f"rm -f -- {safe_quote(remote_file)}")  # files only: never a directory tree
-            ok = runner.run(rm, password=ssh_pw, timeout=15.0) == 0
+            rm_cmd = f"rm -f -- {safe_quote(remote_file)}"  # files only: never a directory tree
+            creds: dict[str, object] = {}
+            if owner := _app_owner(p, remote_file):  # as the app user, never as root
+                rm.insert(1, "-t")
+                rm_cmd, creds = _escalated(p, profile, f"sudo -u {safe_quote(owner)} {rm_cmd}")
+            rm.append(rm_cmd)
+            ok = runner.run(rm, password=ssh_pw, **creds, timeout=15.0) == 0
             console.print(Text(f"  {'Deleted' if ok else 'Failed to delete'}: {rel}", style="yellow" if ok else "red"))
             return
         if not src.is_file():  # a directory, or replaced before we got to it
@@ -1072,6 +1082,14 @@ def _run_sync_watch(
             return
 
         remote_dir = posixpath.dirname(remote_file)
+        if owner := _app_owner(p, remote_file):
+            ec = _sudo_copy_to_remote(
+                str(src), remote_file, False, profile, p, runner, ssh_pw, 60.0,
+                mkdir_dir=remote_dir, owner=owner, quiet=True,
+            )
+            console.print(Text(f"  Synced: {rel}" if ec == 0 else f"  Failed: {rel} (exit code {ec})",
+                               style="green" if ec == 0 else "red"))
+            return
         if remote_dir not in made_dirs:
             mkdir = build_ssh_args(host=p.host, user=p.user, port=p.port, key=p.key)
             mkdir.append(f"mkdir -p {safe_quote(remote_dir)}")
@@ -1143,6 +1161,10 @@ def cmd_sync(profile: str, dry_run: bool, initial: bool, delete: bool) -> None:
     By default only files that change while it runs are uploaded, and nothing
     is ever deleted on the server. Excluded files (.env, wp-config.php, ...)
     are never uploaded or deleted.
+
+    Inside the profile's remote_path, files are written (and with --delete
+    removed) as the profile's sudo_user (the app user), so new files and folders
+    are theirs. Anywhere else sync writes as the SSH user.
     """
     all_pins = load_pins()
     pins = [pin for pin in all_pins if pin.profile == profile]
@@ -1340,12 +1362,48 @@ def _confirm_sudo_copy() -> bool:
     return True
 
 
+def _app_owner(p: "ProfileConfig", remote_dest: str) -> str:
+    """The app user (``sudo_user``) when *remote_dest* is inside the app, else ``""``.
+
+    Only inside ``remote_path``: a config file copied to /etc must not be handed
+    to the web user. Nothing to do when the login user already is the app user.
+    """
+    if not (p.sudo and p.sudo_user) or p.sudo_user == p.user:
+        return ""
+    dest, app = posixpath.normpath(remote_dest), posixpath.normpath(p.remote_path)
+    return p.sudo_user if dest == app or dest.startswith(app.rstrip("/") + "/") else ""
+
+
+# The escalated half of a copy: put the staged SRC at DEST like `cp -R` (after
+# `mkdir -p MK` when given). With an OWNER the write itself runs *as that user*:
+# root only hands over the private staging folder and removes it afterwards.
+# Root must never write, chown or delete inside the app tree, because the app
+# user controls it and a planted symlink would aim that at any path on the
+# server. What the app user creates is theirs; a file they overwrite keeps its
+# owner and mode; one they cannot write is refused.
+_CP_INSTALL = r"""set -eu
+src=$1 dest=$2 owner=$3 mk=$4
+stage=$(dirname -- "$src")
+trap 'rm -rf -- "$stage"' EXIT
+put='[ -z "$3" ] || mkdir -p -- "$3"; cp -R -- "$1" "$2"'
+if [ -z "$owner" ]; then sh -c "$put" sh "$src" "$dest" "$mk"; exit; fi
+chown -R -h -- "$owner:" "$stage"
+if command -v runuser >/dev/null 2>&1; then runuser -u "$owner" -- sh -c "$put" sh "$src" "$dest" "$mk"
+else sudo -u "$owner" sh -c "$put" sh "$src" "$dest" "$mk"; fi
+"""
+
+
 def _sudo_copy_to_remote(
     src: str, remote_dest: str, recursive: bool, profile_name: str,
-    p: "ProfileConfig", runner: PTYRunner, ssh_pw: str, sudo_pw: str, timeout: float,
-    parents: bool = False,
+    p: "ProfileConfig", runner: PTYRunner, ssh_pw: str, timeout: float,
+    mkdir_dir: str = "", owner: str = "", quiet: bool = False,
 ) -> int:
-    """Stage with SCP as the SSH user, then install at the target using root."""
+    """Stage with SCP as the SSH user, then install at the target.
+
+    The install runs as *owner* (see ``_app_owner``) when given, else as root;
+    *mkdir_dir* is created first when given. *quiet* drops scp's progress line
+    (callers that print their own one-line result).
+    """
     from ..core.pty_engine import _scp_target
 
     stage = f"/tmp/spyro-cp-{os.getpid()}-{uuid.uuid4().hex}"
@@ -1367,21 +1425,20 @@ def _sudo_copy_to_remote(
     )
     if runner.run(
         scp_args, password=ssh_pw,
-        on_output=lambda line: _remote(line, f"  [{profile_name}] "), timeout=timeout,
+        on_output=None if quiet else lambda line: _remote(line, f"  [{profile_name}] "), timeout=timeout,
     ) != 0:
         cleanup = build_ssh_args(host=p.host, user=p.user, port=p.port, key=p.key)
         cleanup.append(f"rm -rf -- {safe_quote(stage)}")
         runner.run(cleanup, password=ssh_pw, timeout=10)
         return 1
 
-    mkdir = f"sudo mkdir -p -- {safe_quote(posixpath.dirname(remote_dest))} && " if parents else ""
+    # The trailing rm only matters when sudo itself failed: the script removes the stage.
     install = (
-        f"{mkdir}sudo cp -R -- {safe_quote(stage_source)} {safe_quote(remote_dest)}; "
-        f"result=$?; rm -rf -- {safe_quote(stage)}; exit $result"
+        f"sudo sh -c {safe_quote(_CP_INSTALL)} sh {safe_quote(stage_source)} {_shell_path(remote_dest)} "
+        f"{safe_quote(owner)} {_shell_path(mkdir_dir)}; "
+        f"result=$?; rm -rf -- {safe_quote(stage)} 2>/dev/null; exit $result"
     )
-    creds: dict[str, object] = {"sudo_password": sudo_pw}
-    if p.su:
-        install, creds = _escalated(p, profile_name, install)
+    install, creds = _escalated(p, profile_name, install)
     sudo_args = build_ssh_args(host=p.host, user=p.user, port=p.port, key=p.key)
     sudo_args.insert(1, "-t")
     sudo_args.append(install)
@@ -1425,19 +1482,23 @@ def _copy_to_profile(
         if parents:
             remote_dest = remote_dest.rstrip("/") + "/" + src
 
-        needs_sudo = p.sudo and _remote_copy_needs_sudo(
+        # Inside the app the write runs as the app user, so there is no need to
+        # ask whether the SSH user could write.
+        owner = _app_owner(p, remote_dest)
+        needs_sudo = bool(owner) or (p.sudo and _remote_copy_needs_sudo(
             remote_dest, posixpath.basename(resolved_src.rstrip("/")), p, runner, ssh_pw,
             source_is_target=parents,
-        )
+        ))
         shown_src, shown_dest = src, remote_dest
         console.print(Text(f"[{profile_name}] Copying {shown_src} -> {shown_dest}...", style="cyan"))
         if needs_sudo:
-            if not _confirm_sudo_copy():
+            if owner:
+                console.print(Text(f"  [{profile_name}] Writing as {owner}", style="dim"))
+            elif not _confirm_sudo_copy():  # an unrequested root write: leave time to cancel
                 return 130
-            sudo_pw = prompt_for_credential(profile_name, p.user)
             exit_code = _sudo_copy_to_remote(
-                resolved_src, remote_dest, recursive, profile_name, p,
-                runner, ssh_pw, sudo_pw, timeout, parents=parents or mkdir,
+                resolved_src, remote_dest, recursive, profile_name, p, runner, ssh_pw, timeout,
+                mkdir_dir=posixpath.dirname(remote_dest) if parents or mkdir else "", owner=owner,
             )
             shown_src, shown_dest = src, remote_dest
         else:
@@ -1515,10 +1576,14 @@ def _copy_to_profile(
 def cmd_cp(src: str, dest: str, recursive: bool, mkdir: bool, parents: bool, profile: tuple[str, ...] | None, all_profiles: bool, except_profiles: str, timeout: float | None, from_home: bool) -> None:
     """Securely copy files with auto-sudo escalation.
 
-    Local-to-remote copies on sudo-enabled profiles check destination permissions.
-    Protected paths are announced, wait three seconds for Ctrl-C cancellation, then
-    stage with SCP and install with root sudo (not sudo_user). Existing destination
-    ownership and mode are retained; newly created files are root-owned.
+    Inside the profile's remote_path, the copy is written as the profile's
+    sudo_user (the app user), so new files and folders are theirs. A file that
+    already exists is overwritten in place and keeps its owner and mode; one the
+    app user cannot write is refused.
+
+    Elsewhere, local-to-remote copies on sudo-enabled profiles check destination
+    permissions. Protected paths are announced, wait three seconds for Ctrl-C
+    cancellation, then are installed by root; newly created files are root-owned.
 
     A remote path is marked with a leading ':'. Absolute (/x) and home (~/x)
     remote paths are used as given. A relative one (:.env, :storage/) starts in
@@ -2144,8 +2209,8 @@ def cmd_tinker(eval: str, file: str | None, no_escalate: bool, timeout: float | 
     ssh_args.insert(1, "-t")
     repl = f"{cd_cmd} && {_sudo_prefix(p, no_escalate)}php artisan tinker"
     ssh_pw = prompt_for_credential(profile, p.user)
-    creds: dict[str, object] = {"sudo_password": ssh_pw if escalate else ""}
-    if escalate and p.su:
+    creds: dict[str, object] = {"sudo_password": ""}
+    if escalate:
         repl, creds = _escalated(p, profile, repl)
     ssh_args.append(repl)
 
@@ -3405,7 +3470,10 @@ def diff(profile: str) -> None:
 @_profile_option
 @click.argument("source", default=".env", required=False)
 def push(profile: str, source: str) -> None:
-    """Push local .env file to remote server."""
+    """Push local .env file to remote server.
+
+    With a sudo_user the .env is written as that user (a new one is theirs).
+    """
     from ..core.pty_engine import _scp_target
 
     src = Path(source).expanduser().resolve()
@@ -3433,7 +3501,10 @@ def push(profile: str, source: str) -> None:
 
     runner = PTYRunner()
     err_console.print(f"[cyan]Uploading {source} to {p.host}:{remote_dest}...[/cyan]")
-    ec = runner.run(scp_args, password=ssh_pw, timeout=30.0)
+    if owner := _app_owner(p, remote_dest):  # written as the app user, so a new .env is theirs
+        ec = _sudo_copy_to_remote(str(src), remote_dest, False, profile, p, runner, ssh_pw, 30.0, owner=owner, quiet=True)
+    else:
+        ec = runner.run(scp_args, password=ssh_pw, timeout=30.0)
 
     if ec == 0:
         console.print(f"[green]✓ .env pushed to {profile}[/green]")

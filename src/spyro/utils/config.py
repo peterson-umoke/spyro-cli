@@ -57,7 +57,7 @@ class ProfileConfig:
     wordpress: bool = False  # detect WordPress / WP-CLI
     wp_cli_path: str = ""  # custom path to wp-cli (default: auto-detect)
     sudo: bool = False  # whether sudo is available
-    sudo_user: str = ""  # run app commands as this user (sudo -u), default root
+    sudo_user: str = ""  # the app user: app commands run as it, files written into remote_path belong to it
     su: bool = False  # escalate with `su` + the root password instead of sudo (implies sudo)
     env_files: list[str] = field(default_factory=lambda: [".env"])
     extra: dict[str, Any] = field(default_factory=dict)
@@ -218,6 +218,7 @@ def apply_ssh_to_profile(profile: ProfileConfig, explicit: set[str] | None = Non
         profile.host = ssh_settings["hostname"]
     if "user" in ssh_settings and unset["user"]:
         profile.user = ssh_settings["user"]
+        profile.sudo = profile.sudo or profile.user == "root"
     if "port" in ssh_settings and unset["port"]:
         profile.port = int(ssh_settings["port"])
     if "identityfile" in ssh_settings and unset["key"]:
@@ -259,7 +260,9 @@ def _parse_profile(name: str, raw: dict[str, Any]) -> ProfileConfig:
         artisan=raw.get("artisan", False),
         wordpress=raw.get("wordpress", False),
         wp_cli_path=raw.get("wp_cli_path", ""),
-        sudo=bool(raw.get("sudo", False) or raw.get("su", False)),
+        # A root login is already escalated: it gets every `sudo` code path
+        # (run through a shim, see root_command) and can step down to sudo_user.
+        sudo=bool(raw.get("sudo", False) or raw.get("su", False) or raw.get("user") == "root"),
         su=bool(raw.get("su", False)),
         sudo_user=raw.get("sudo_user", ""),
         env_files=raw.get("env_files", [".env"]),
@@ -412,7 +415,7 @@ port = 22
 remote_path = "/var/www/app"
 artisan = true
 sudo = true
-# sudo_user = "www-data"   # run artisan/tinker/wp as this user instead of root
+# sudo_user = "www-data"   # the app user: runs artisan/tinker/wp and owns files written into remote_path
 # su = true                # no sudo on the server: become root with `su` and the root password
 #                          # (store it with: spyro auth set -p staging --su)
 # Remote ports to tunnel to localhost (spyro up); the local port is the same

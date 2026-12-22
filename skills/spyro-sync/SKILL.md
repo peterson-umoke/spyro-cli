@@ -11,7 +11,7 @@ Watch pinned directories and auto-sync to remote server.
 
 ## Before you run it
 
-Uploads pinned directories (`spyro pin`) when files change; `--dry-run` first. Secrets/caches are excluded by framework rules. By default it only uploads files that change while it is running and never deletes: `--initial` first uploads every non-excluded file, `--delete` also removes the remote file when one is deleted locally (files only, never excluded ones). It writes as the SSH user, with no sudo: the remote directory must be writable by that user. Missing remote folders are created.
+Uploads pinned directories (`spyro pin`) when files change; `--dry-run` first. Secrets/caches are excluded by framework rules. By default it only uploads files that change while it is running and never deletes: `--initial` first uploads every non-excluded file, `--delete` also removes the remote file when one is deleted locally (files only, never excluded ones). Inside `remote_path` it writes and deletes as the profile's `sudo_user` (the app user), so new files and folders are theirs. Otherwise it writes as the SSH user. Missing remote folders are created.
 
 Read `spyro profiles` first for hosts and `remote_path`; the `spyro` skill has the safety rules.
 
@@ -26,6 +26,10 @@ Usage: spyro sync [OPTIONS]
 
   By default only files that change while it runs are uploaded, and nothing is ever deleted on the
   server. Excluded files (.env, wp-config.php, ...) are never uploaded or deleted.
+
+  Inside the profile's remote_path, files are written (and with --delete removed) as the profile's
+  sudo_user (the app user), so new files and folders are theirs. Anywhere else sync writes as the
+  SSH user.
 
 Options:
   -p, --profile TEXT  Profile name (optional with one profile or a [defaults] profile)

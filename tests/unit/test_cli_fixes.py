@@ -126,12 +126,12 @@ def test_cp_parents_with_colon_prefixed_dest_does_not_create_a_dir_named_colon(p
     runner_cls = MagicMock()
     runner_cls.return_value.run.return_value = 0
     with patch.object(commands, "PTYRunner", runner_cls):
-        result = invoke("cp", "app/Foo.php", ":/var/www/app", "--parents", "-p", "a")
+        result = invoke("cp", "app/Foo.php", ":/srv/app", "--parents", "-p", "plain")
     assert result.exit_code == 0, result.output
     calls = [call.args[0] for call in runner_cls.return_value.run.call_args_list]
-    assert any(args[-1] == "mkdir -p /var/www/app/app" for args in calls)
+    assert any(args[-1] == "mkdir -p /srv/app/app" for args in calls)
     scp_call = next(args for args in calls if args[0] == "scp")
-    assert scp_call[-1] == "u@h.example.com:/var/www/app/app/Foo.php"
+    assert scp_call[-1] == "u@p.example.com:/srv/app/app/Foo.php"
 
 
 def test_cp_failure_exits_nonzero_and_timeout_is_configurable(project):
