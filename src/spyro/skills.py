@@ -17,7 +17,7 @@ NOTES: dict[str, str] = {
     "apache": "Service group for Apache hosts (`status`, `version`, `modules`, `sites`, `restart`). `restart` needs a profile with `sudo = true`.",
     "artisan": (
         "Runs `php artisan <args>` inside `remote_path` (its Capistrano `current/` when present). "
-        "On a `sudo = true` profile it runs as `sudo_user` (or root); `--no-escalate` runs as the SSH user. "
+        "On a `sudo = true` profile, or one that logs in as root, it runs as `sudo_user` (or root); `--no-escalate` runs as the SSH user. "
         "Needs `artisan = true` on the profile. Pass artisan flags after the command: "
         "`spyro artisan migrate --force -p staging`. It always runs with `--no-interaction`: a command that would "
         "ask a question fails or takes its default instead of hanging. The remote exit status is spyro's exit status."
@@ -32,7 +32,7 @@ NOTES: dict[str, str] = {
     "cp": (
         "Remote side: `:relative` resolves against the profile's `remote_path`; `/abs` and `~/x` are used as given "
         "(no colon). `--home` resolves relative paths against the SSH home instead. "
-        "Use `-r` for directories, `--mkdir` to create a missing destination folder (`--parents` re-creates the source's relative path under DEST instead). On `sudo = true` profiles, local-to-remote copies check destination permissions; protected targets are staged and installed with root sudo after a three-second Ctrl-C window. Existing destination ownership and mode are retained; new files are root-owned. "
+        "Use `-r` for directories, `--mkdir` to create a missing destination folder (`--parents` re-creates the source's relative path under DEST instead). Inside `remote_path`, new files and folders are given to the profile's `sudo_user` (the app user); a file that already exists keeps its owner and mode. Elsewhere on `sudo = true` profiles, protected targets are installed by root after a three-second Ctrl-C window and new files are root-owned. "
         "Prefer `-p <profile>` over `--all`; `--all` also hits production profiles."
     ),
     "db": (
@@ -49,7 +49,7 @@ NOTES: dict[str, str] = {
     "env": (
         "`env diff` never prints values (every value is `***`), only which keys differ. "
         "`env pull` writes the remote .env to a local file: never cat or paste its contents into a chat. "
-        "`env push` overwrites the remote .env; the local file must exist. "
+        "`env push` overwrites the remote .env (a new one is created as the profile's `sudo_user`); the local file must exist. "
         "To change one key use `env set` (update or add), `env unset` (delete), `env hide`/`env unhide` "
         "(comment out / back in); commented lines are never treated as values. "
         "Never put a value on the command line: "
@@ -115,8 +115,9 @@ NOTES: dict[str, str] = {
         "Uploads pinned directories (`spyro pin`) when files change; `--dry-run` first. Secrets/caches are excluded by "
         "framework rules. By default it only uploads files that change while it is running and never deletes: `--initial` first "
         "uploads every non-excluded file, `--delete` also removes the remote file when one is deleted locally "
-        "(files only, never excluded ones). It writes as "
-        "the SSH user, with no sudo: the remote directory must be writable by that user. Missing remote folders are created."
+        "(files only, never excluded ones). Inside `remote_path`, new files and folders are given to the profile's "
+        "`sudo_user` (the app user); on `sudo = true` profiles a folder the SSH user cannot write is written by root. "
+        "Otherwise it writes as the SSH user. Missing remote folders are created."
     ),
     "tinker": (
         "`php artisan tinker`: interactive (needs a tty), `-e` one expression via PsySH, `-f` runs a file "

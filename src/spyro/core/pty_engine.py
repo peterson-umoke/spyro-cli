@@ -74,6 +74,13 @@ def su_command(cmd: str) -> str:
     return f"echo {SU_MARKER}; su root -c {shlex.quote(_SU_SHIM + cmd)}"
 
 
+def root_command(cmd: str) -> str:
+    """*cmd* for a profile that logs in as root: already in the root shell, so
+    the same shim runs spyro's ``sudo`` commands with no sudo installed and no
+    password (``sudo -u <app user>`` steps down with ``runuser``)."""
+    return _SU_SHIM + cmd
+
+
 _HOST_KEY_PROMPTS = [
     re.compile(r"Are you sure you want to continue connecting", re.IGNORECASE),
 ]

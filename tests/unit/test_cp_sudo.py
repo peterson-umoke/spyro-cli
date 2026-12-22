@@ -15,6 +15,7 @@ def _profile(*, sudo: bool = True) -> MagicMock:
         port=22,
         key="",
         sudo=sudo,
+        sudo_user="",
         su=False,
         remote_path="/srv/app",
     )
@@ -41,7 +42,7 @@ def test_cp_escalates_copy_to_nonwritable_remote_destination(tmp_path: Path) -> 
     delay.assert_called_once_with(3)
     commands = [call.args[0] for call in runner.run.call_args_list]
     assert any(args[0] == "ssh" and "-w" in args[-1] for args in commands)
-    assert any(args[0] == "ssh" and "sudo cp -R" in args[-1] for args in commands)
+    assert any(args[0] == "ssh" and "sudo sh -c" in args[-1] and "cp -R" in args[-1] for args in commands)
     assert any(args[0] == "scp" and "/etc/app.conf" not in args[-1] for args in commands)
 
 
